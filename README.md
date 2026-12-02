@@ -498,3 +498,7 @@ first if it complains).
 | `.gitignore` | Keeps build artefacts (dist/, *.fap) out of git — the .fap goes on the Release |
 | `gov_scan_10px.png` | App icon |
 | `dist/gov_scan.fap` | Built app, APPCHK passed — NOT committed, upload as a Release asset |
+
+## Support
+
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/anthonyleebuilds)
