@@ -150,6 +150,43 @@ uint32_t gov_beep_interval_ms(GovLevel level) {
     }
 }
 
+void gov_range_estimate(char* dst, size_t size, float rssi_dbm, bool antenna_ext) {
+    if(dst == NULL || size == 0) return;
+    /* Brackets follow the proximity levels exactly: > -45 VC,
+     * -60..-45 HOT, -75..-60 WARM, -90..-75 SIGNAL, < -90 COLD.
+     * Feet close, miles far — imperial only, no metres on screen.
+     * EXT is ~3x INT (about +10 dB). Reference: a strong 5 W
+     * handheld; a weak 10 mW fob/sensor reads the same RSSI at a
+     * fraction of these distances (see the README range tables). */
+    const char* est;
+    if(antenna_ext) {
+        if(rssi_dbm > -45.0f) {
+            est = "<300ft";
+        } else if(rssi_dbm >= -60.0f) {
+            est = "300ft-0.3mi";
+        } else if(rssi_dbm >= -75.0f) {
+            est = "0.3-2mi";
+        } else if(rssi_dbm >= -90.0f) {
+            est = "2-6mi";
+        } else {
+            est = "6+mi";
+        }
+    } else {
+        if(rssi_dbm > -45.0f) {
+            est = "<100ft";
+        } else if(rssi_dbm >= -60.0f) {
+            est = "100-500ft";
+        } else if(rssi_dbm >= -75.0f) {
+            est = "500ft-0.6mi";
+        } else if(rssi_dbm >= -90.0f) {
+            est = "0.6-3mi";
+        } else {
+            est = "3+mi";
+        }
+    }
+    snprintf(dst, size, "%s", est);
+}
+
 uint8_t gov_rssi_to_bar(float rssi_dbm, uint8_t width) {
     if(rssi_dbm <= GOV_RSSI_FLOOR_DBM) return 0;
     if(rssi_dbm >= GOV_RSSI_CEIL_DBM) return width;
@@ -237,4 +274,63 @@ void gov_shuffle_steps(uint32_t* steps, size_t count, uint32_t seed) {
         steps[i] = steps[j];
         steps[j] = tmp;
     }
+}
+
+/* --- Manual tune helpers (v1.3) --- */
+
+static const uint32_t gov_tune_step_table[GOV_TUNE_STEP_COUNT] = {
+    10000u, /* 10 kHz — fine */
+    100000u, /* 100 kHz — default */
+    1000000u, /* 1 MHz */
+    10000000u, /* 10 MHz — coarse */
+};
+
+static const char* gov_tune_step_labels[GOV_TUNE_STEP_COUNT] = {
+    "10 kHz",
+    "100 kHz",
+    "1 MHz",
+    "10 MHz",
+};
+
+uint32_t gov_tune_step_hz(size_t step_idx) {
+    if(step_idx >= GOV_TUNE_STEP_COUNT) return 100000u;
+    return gov_tune_step_table[step_idx];
+}
+
+const char* gov_tune_step_label(size_t step_idx) {
+    if(step_idx >= GOV_TUNE_STEP_COUNT) return "100 kHz";
+    return gov_tune_step_labels[step_idx];
+}
+
+size_t gov_tune_step_cycle(size_t step_idx, int direction) {
+    /* Normalise the index first so a stale value can never
+     * escape the cycle. */
+    size_t idx = (step_idx < GOV_TUNE_STEP_COUNT) ? step_idx : 1;
+    if(direction > 0) {
+        return (idx + 1) % GOV_TUNE_STEP_COUNT;
+    }
+    if(direction < 0) {
+        return (idx + GOV_TUNE_STEP_COUNT - 1) % GOV_TUNE_STEP_COUNT;
+    }
+    return idx;
+}
+
+uint32_t gov_tune_step_freq(uint32_t freq_hz, uint32_t step_hz, int direction) {
+    /* Clamp the input first: a frequency already outside the
+     * range (e.g. a stale held value) steps from the nearest
+     * edge instead of from out of range. */
+    uint32_t freq = freq_hz;
+    if(freq < GOV_TUNE_MIN_HZ) freq = GOV_TUNE_MIN_HZ;
+    if(freq > GOV_TUNE_MAX_HZ) freq = GOV_TUNE_MAX_HZ;
+    if(direction > 0) {
+        /* 64-bit math: freq + step can exceed 32 bits in theory,
+         * and the clamp must win over any wrap. */
+        uint64_t next = (uint64_t)freq + (uint64_t)step_hz;
+        return (next > GOV_TUNE_MAX_HZ) ? GOV_TUNE_MAX_HZ : (uint32_t)next;
+    }
+    if(direction < 0) {
+        if(step_hz >= freq - GOV_TUNE_MIN_HZ) return GOV_TUNE_MIN_HZ;
+        return freq - step_hz;
+    }
+    return freq;
 }

@@ -6,9 +6,60 @@ strength) at each step, and shows how strong the signal is — FAR /
 SIGNAL / WARM / HOT / VERY CLOSE — with a big bar, a beep rate that
 speeds up as the signal gets stronger, and vibration on HOT and above.
 
-> **NOT TESTED ON REAL HARDWARE.** Built with uFBT (SDK 1.5.1 /
-> API 88.2) and passed APPCHK on the VM. Run it on your Flipper
-> first — that is the real test.
+> **TESTED ON REAL HARDWARE.** v1.1 was tested Dec 1, 2026:
+> 413.099 MHz Federal, SIGNAL, RSSI −80 dBm, 10 passes, WiFi
+> devboard attached (photo verified). v1.3 is built with uFBT
+> (SDK 1.5.1 / API 88.2) and passed APPCHK on the VM — run it
+> on your Flipper first, that is the real test for v1.3 (v1.2
+> was never tested on hardware either).
+
+## What's new in v1.3
+
+- **Tune mode (menu → Tune Frequency).** Park on ANY frequency
+  in 300–928 MHz — not just the sweep's band steps. Starts on
+  the last swept/held frequency, or 433.92 MHz if there isn't
+  one. Up/Down steps by the step size (hold the key to keep
+  stepping), Left/Right cycles the step size through 10 kHz /
+  100 kHz / 1 MHz / 10 MHz, OK locks the tuned frequency
+  (tuning keys do nothing while locked; OK again unlocks).
+  Same RSSI / proximity bar / EST range / beep / vibrate /
+  hit-logging as holding a frequency in the sweep.
+- **INVALID handling.** If the firmware's `is_frequency_valid`
+  refuses a frequency (stock HAL gaps, e.g. 348–387 MHz and
+  464–779 MHz), Tune shows `INVALID <freq> skipped` and parks
+  on the nearest valid step in the direction you were stepping
+  — the radio is never parked on a refused frequency, and the
+  app never crashes. At 300 / 928 MHz it stops — it never
+  wraps around.
+- **Peak in Tune mode** is per tuned frequency (strongest RSSI
+  on the frequency currently parked on), reset when the
+  frequency changes.
+
+## What's new in v1.2
+
+- **Estimated range on the proximity bar.** The scan screen
+  now shows `EST 0.6-3mi INT` (or `EXT`) on the status line,
+  right under the bar next to the RSSI — feet for close
+  ranges, miles for far ones, never metres on screen. The
+  reference is a strong 5 W handheld on the gov bands; see
+  the "Estimated range" section for the full tables,
+  including the weak-transmitter numbers and the warning
+  that RSSI is not distance.
+- **Antenna toggle (menu → Antenna: INT / EXT).** Picks the
+  range scale. INT = internal PCB antenna, EXT = external
+  CC1101 + real antenna (~3x the range, about +10 dB). If an
+  external CC1101 is detected when a scan starts, EXT is
+  picked automatically — until you change it in the menu,
+  then your choice wins. The scan screen's top-right corner
+  shows which scale is active (INT / EXT).
+- **Peak display fixed.** v1.1's Pk read −120 dBm in the live
+  photo because the peak was reset on every step. Pk is now
+  per-pass / per-hold (strongest RSSI seen this pass, or on
+  the held frequency), reset only on scan start, group/UHF/
+  mode change, or a new pass.
+- The scan screen's bottom line now shows band group +
+  threshold + UHF state (`FED thr -90 UHF ON`) instead of
+  the key hints (those live in About & Limits).
 
 ## What's new in v1.1
 
@@ -95,6 +146,62 @@ Menu → **Scan: SWEEP / HOP**. Default SWEEP.
   by a hop landing on it mid-burst. The scan screen shows `HOP`
   or `SWEEP` (or `HOLD`) on the status line.
 
+## Tune mode — hold any frequency in 300–928 MHz
+
+Menu → **Tune Frequency**. This is separate from the sweep:
+the sweep walks its band steps, Tune parks on exactly the
+frequency you pick and stays there, sampling RSSI
+continuously — the same listening you get from holding a
+frequency in the sweep, but starting anywhere you want.
+
+- **Range:** any frequency from 300 MHz to 928 MHz, the
+  CC1101's whole range. Not limited to the band table — gaps
+  between bands (e.g. 600 MHz) are tunable too, if the
+  firmware allows them (see INVALID below).
+- **Starting frequency:** the last swept/held frequency if
+  there is one (e.g. you held 413.099 MHz in the sweep, Tune
+  opens on 413.099 MHz), otherwise 433.92 MHz.
+- **Step sizes (Left/Right cycles):** 10 kHz (fine) /
+  100 kHz (default) / 1 MHz / 10 MHz (coarse). The current
+  step is shown on the bottom line (`STEP 100 kHz`).
+- **Up/Down:** frequency ± one step. Hold the key to keep
+  stepping (key repeat). At 300 MHz stepping down stays at
+  300 MHz; at 928 MHz stepping up stays at 928 MHz — it
+  never wraps around.
+- **OK: LOCK.** Locks the tuned frequency — Up/Down and
+  Left/Right do nothing while locked, so you can't bump it
+  by accident. The status line reads `LOCK` instead of
+  `TUNE`. OK again unlocks. Long OK mutes, locked or not.
+- **Same metering as the sweep:** proximity level + bar,
+  `EST` range bracket (feet/miles, INT/EXT scale), beep rate
+  that speeds up with signal strength, vibration on HOT and
+  VERY CLOSE, hit logging to SD above the threshold.
+- **Back** returns to the menu and releases the radio cleanly,
+  same as leaving the scan view.
+
+### INVALID — when the firmware refuses a frequency
+
+The stock firmware's HAL only accepts 300–348, 387–464, and
+779–928 MHz, so on stock firmware the gaps (348–387 MHz and
+464–779 MHz) are refused — Unleashed may accept more. Tune
+asks the radio about every frequency (`is_frequency_valid`),
+so whatever your firmware allows is what you can park on.
+
+- If the frequency you step to is refused, the screen shows
+  `INVALID <freq> skipped` on the bottom line and the radio
+  parks on the **nearest valid step in the direction you were
+  stepping** instead. Example: stepping up from 340 MHz at
+  100 kHz on stock firmware skips the 348–387 MHz gap and
+  parks on 387 MHz, showing `INVALID 348.000 MHz skipped`
+  (the first refused step). The radio is never parked on a
+  refused frequency.
+- If no valid frequency exists in that direction up to the
+  band edge, the radio stays parked where it was and the
+  screen keeps showing `INVALID`.
+- Stepping again continues from the refused target, so
+  repeated presses keep walking in the same direction
+  instead of re-trying the same refused step.
+
 ## Proximity meter (RSSI → distance feel)
 
 | RSSI | Level | Beep | Vibration |
@@ -107,6 +214,68 @@ Menu → **Scan: SWEEP / HOP**. Default SWEEP.
 
 Auto-hold: at −60 dBm (HOT) and above the sweep locks onto that
 frequency and keeps sampling it. Any key resumes the sweep.
+
+## Estimated range — with and without an antenna
+
+The scan screen's `EST` readout is a **rough bracket, not a
+measurement**. It assumes a **strong 5 W handheld** on the gov
+bands, outdoors, with a clear-ish path. The transmitter's power
+is unknown to the Flipper, so the same RSSI could be a weak
+transmitter close by or a strong one far away — a −80 dBm
+SIGNAL on a 5 W radio can be 0.6–3 miles away in town, while
+the same −80 dBm from a 10 mW key fob would be a few hundred
+feet at most. Walls, terrain, and antennas move every number.
+Treat each bracket as "getting warmer / colder", never as an
+exact distance.
+
+### Strong transmitter — 5 W handheld / mobile / base (on-screen reference)
+
+This is what `EST` on the scan screen shows. EXT is ~3x INT
+(about +10 dB from an external CC1101 + real antenna).
+
+| RSSI | Level | Internal PCB antenna (INT) | External CC1101 (EXT) |
+|---|---|---|---|
+| > −45 dBm | VERY CLOSE | <100 ft | <300 ft |
+| −60 to −45 dBm | HOT | 100–500 ft | 300 ft–0.3 mi |
+| −75 to −60 dBm | WARM | 500 ft–0.6 mi | 0.3–2 mi |
+| −90 to −75 dBm | SIGNAL | 0.6–3 mi | 2–6 mi |
+| < −90 dBm | FAR / COLD | 3+ mi * | 6+ mi * |
+
+\* FAR / COLD means either a strong transmitter 3+ (INT) / 6+
+(EXT) miles away, or a weak transmitter already out of range.
+A 5 W base station can be heard even farther than this with
+line of sight — miles farther, limited by terrain, not by
+the Flipper's sensitivity.
+
+### Weak transmitter — ~10 mW key fob / sensor (README only, not on screen)
+
+Same radio, far shorter reach — this is why the on-screen
+number must never be read as distance on its own.
+
+| Antenna | Indoors | Outdoors |
+|---|---|---|
+| Internal PCB antenna | 65–160 ft | 160–330 ft |
+| External CC1101 | 160–330 ft | 650 ft–0.3 mi |
+| External + directional antenna | — | 0.3–0.6+ mi |
+
+An external CC1101 with an LNA is roughly 10–15 dB better than
+the internal radio, and turns about 16–33 ft of onboard range
+into 230–500 ft external for a low-power transmitter — a 10–20x
+range improvement on 868/915 MHz, where the internal match is
+at its worst.
+
+### Assumptions behind the numbers
+
+- Free-space-ish falloff (~6 dB per doubling of distance) from
+  the reference power, outdoors, 400–900 MHz.
+- INT = Flipper's stock PCB-trace antenna, held upright.
+  Orientation matters — rotate the Flipper if a signal reads
+  weak. EXT = external CC1101 module with a real antenna.
+- Indoor numbers assume walls in the way; outdoor numbers
+  assume a mostly clear path. A hill, a building, or a metal
+  roof can cut any of these by a lot, and a base station on a
+  tower can stretch the strong-transmitter numbers far past
+  the table.
 
 ## What it can and cannot detect — read this first
 
@@ -136,10 +305,13 @@ frequency and keeps sampling it. Any key resumes the sweep.
   sitting between steps.
 - **External CC1101:** GovScan scans with the *internal* radio.
   On entering a scan it probes for an external CC1101 the stock
-  way (OTG rail on, check, OTG restored) and shows `EXT` on the
-  scan screen if one answers. An attached HotSwap / expansion
-  board does not block the internal radio. For a first test,
-  remove external modules anyway to rule them out.
+  way (OTG rail on, check, OTG restored). If one answers, the
+  Antenna scale defaults to EXT (menu → Antenna can override
+  it), the scan screen's top-right corner shows `EXT`, and the
+  `EST` readout uses the EXT brackets (~3x INT). An attached
+  HotSwap / expansion board does not block the internal radio.
+  For a first test, remove external modules anyway to rule
+  them out.
 
 ## Controls
 
@@ -148,8 +320,10 @@ frequency and keeps sampling it. Any key resumes the sweep.
 | Item | Action |
 |---|---|
 | Start Scan | Enter the scan view |
+| Tune Frequency | Enter Tune mode — park on any frequency in 300–928 MHz |
 | 450-512 MHz: ON/OFF | Toggle the UHF band in/out of ALL + PUBSAFE |
 | Scan: SWEEP / HOP | Toggle sequential vs shuffled visit order |
+| Antenna: INT / EXT | Range-estimate scale: INT = internal PCB antenna, EXT = external CC1101 (~3x the range). Auto-picked from the probe on scan start until you change it |
 | Recent Hits | Last 10 hits |
 | About & Limits | Bands, modes, limits, troubleshooting |
 | Exit | Clean exit — stops the timer, releases the radio |
@@ -165,6 +339,62 @@ frequency and keeps sampling it. Any key resumes the sweep.
 | Left / Right | Cycle band group (ALL → FED → PUBSAFE → ISM) |
 | Up / Down | Threshold ±5 dB (−95 to −55 dBm, default −85) |
 | Back | Back to menu |
+
+### Tune screen
+
+| Key | Action |
+|---|---|
+| OK | Lock / unlock the tuned frequency (tuning keys do nothing while locked) |
+| OK (on an error screen) | Retry starting the radio |
+| Long OK | Mute / unmute beeps |
+| Left / Right | Cycle step size (10 kHz → 100 kHz → 1 MHz → 10 MHz → 10 kHz) |
+| Up / Down | Frequency ± one step (hold to keep stepping) |
+| Back | Back to menu (radio released cleanly) |
+
+### Scan screen layout
+
+```
+413.099 MHz Federal        INT
+SIGNAL
+[##########--------------------]
+RSSI -80 dBm   Pk -72 dBm
+SWEEP EST 0.6-3mi INT
+FED thr -90  UHF ON
+```
+
+- Line 1: frequency + band, with the antenna scale (INT/EXT)
+  top-right (MUTE replaces it while muted).
+- Line 2 + bar: proximity level and RSSI bar.
+- Line 3: live RSSI and Pk — the strongest RSSI seen this
+  pass (or on the held frequency while holding).
+- Line 4: visit order (SWEEP / HOP / HOLD) + `EST` range
+  bracket + antenna scale. This is the v1.2 range readout.
+- Line 5: band group, threshold, UHF on/off (or "Any key
+  resumes sweep" while holding).
+
+### Tune screen layout
+
+```
+413.099 MHz Federal        INT
+SIGNAL
+[##########--------------------]
+RSSI -80 dBm   Pk -72 dBm
+TUNE EST 0.6-3mi INT
+STEP 100 kHz  U/D tune
+```
+
+- Line 1: parked frequency + band (or `TUNE` if the frequency
+  is in a gap between bands), with the antenna scale (INT/EXT)
+  top-right (MUTE replaces it while muted).
+- Line 2 + bar: proximity level and RSSI bar.
+- Line 3: live RSSI and Pk — the strongest RSSI on the tuned
+  frequency (reset when the frequency changes).
+- Line 4: `TUNE` (or `LOCK` while locked) + `EST` range
+  bracket + antenna scale.
+- Line 5: step size + hint (`STEP 100 kHz  U/D tune`), or
+  `LOCKED - OK to unlock` while locked, or
+  `INVALID 600.000 MHz skipped` when the last step skipped a
+  refused frequency.
 
 ## Troubleshooting
 
@@ -223,12 +453,13 @@ cd gov-scanner
 PYTHONPATH=$HOME/.local/lib/python3.12/site-packages python3.12 -m ufbt build
 ```
 
-Output: `dist/gov_scan.fap` (17,692 bytes, APPCHK passed, API 88.2,
+Output: `dist/gov_scan.fap` (23,808 bytes, APPCHK passed, API 88.2,
 Target 7). Copy the fresh build into `dist/` — uFBT leaves it in
 `~/.ufbt/build/gov_scan.fap`.
 
 Host tests for the pure logic (band table, levels, beep rates,
-step list, UHF toggle, hop permutation, formatting) — no SDK needed:
+step list, UHF toggle, hop permutation, tune stepping / step-size
+cycling / clamping, formatting) — no SDK needed:
 
 ```sh
 gcc -Wall -Wextra -I. -o /tmp/gov_scan_logic_test tests/host_test.c gov_scan_logic.c
@@ -245,7 +476,8 @@ first if it complains).
 2. Copy `dist/gov_scan.fap` to the Flipper SD card at
    `/ext/apps/Sub-GHz/gov_scan.fap` (create the folder if needed).
    If an old `gov_scan.fap` is already there, overwrite it —
-   v1.0's file is 13,892 bytes, v1.1's is 17,692 bytes.
+   v1.0's file is 13,892 bytes, v1.1's is 17,692 bytes, v1.2's
+   is 18,876 bytes, v1.3's is 23,808 bytes.
 3. On the Flipper: Apps → Sub-GHz → GovScan.
 4. Menu → Start Scan. Hold the Flipper upright; the stock antenna
    is the PCB trace, so orientation matters — rotate it if a
@@ -258,9 +490,11 @@ first if it complains).
 
 | File | What it is |
 |---|---|
-| `gov_scan.c` | App: UI, sweep timer, radio, beeps, vibration, SD log |
-| `gov_scan_logic.h` / `.c` | Pure logic: band table, levels, bar, formatting, step list, hop shuffle |
+| `gov_scan.c` | App: UI, sweep + tune views, timer, radio, beeps, vibration, SD log |
+| `gov_scan_logic.h` / `.c` | Pure logic: band table, levels, bar, formatting, step list, hop shuffle, tune stepping |
 | `tests/host_test.c` | Host tests for the logic (gcc, no SDK) |
-| `application.fam` | uFBT manifest (appid `gov_scan`, v1.1) |
+| `application.fam` | uFBT manifest (appid `gov_scan`, v1.3) |
+| `LICENSE` | MIT license |
+| `.gitignore` | Keeps build artefacts (dist/, *.fap) out of git — the .fap goes on the Release |
 | `gov_scan_10px.png` | App icon |
-| `dist/gov_scan.fap` | Built app, APPCHK passed |
+| `dist/gov_scan.fap` | Built app, APPCHK passed — NOT committed, upload as a Release asset |

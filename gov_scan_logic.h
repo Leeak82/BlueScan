@@ -33,6 +33,18 @@ extern "C" {
  * be missed — that is the speed/coverage trade-off, stated here. */
 #define GOV_SCAN_STEP_HZ 200000u
 
+/* Manual tune (v1.3): any frequency in the CC1101's range, not
+ * just the predefined band steps. Clamped at both ends — no
+ * wrap-around. Default start is 433.92 MHz (or the last
+ * swept/held frequency, if there is one). */
+#define GOV_TUNE_MIN_HZ     300000000u
+#define GOV_TUNE_MAX_HZ     928000000u
+#define GOV_TUNE_DEFAULT_HZ 433920000u
+
+/* Tune step sizes, cycled with Left/Right in Tune mode:
+ * 10 kHz (fine) / 100 kHz / 1 MHz / 10 MHz (coarse). */
+#define GOV_TUNE_STEP_COUNT 4
+
 /* Hit threshold: RSSI at/above this counts as a signal worth
  * showing and logging. Default -85 dBm; adjustable on the Flipper
  * with Up/Down in 5 dB steps. */
@@ -114,6 +126,22 @@ uint32_t gov_beep_interval_ms(GovLevel level);
 /* Bar fill, 0..width, for an RSSI reading. */
 uint8_t gov_rssi_to_bar(float rssi_dbm, uint8_t width);
 
+/* Estimated range, as a SHORT on-screen string — feet for close
+ * ranges, miles for far ones, never meters/kilometres on screen:
+ *   INT: "<100ft", "100-500ft", "500ft-0.6mi", "0.6-3mi", "3+mi"
+ *   EXT: "<300ft", "300ft-0.3mi", "0.3-2mi", "2-6mi", "6+mi"
+ * Reference transmitter: a strong 5 W handheld on the gov bands
+ * (the use case this app is for). EXT is ~3x INT (~+10 dB from
+ * an external CC1101 + real antenna). These are ROUGH BRACKETS,
+ * not distance: the transmitter's power is unknown, so the same
+ * RSSI could be a weak transmitter close by or a strong one far
+ * away; walls, terrain and antennas move the numbers too. The
+ * brackets line up with gov_proximity_level() (> -45 / -60 /
+ * -75 / -90 dBm). Longest string is 11 chars, so the status
+ * line stays at 25 chars — the same width as v1.1's line that
+ * fit on the live photo. */
+void gov_range_estimate(char* dst, size_t size, float rssi_dbm, bool antenna_ext);
+
 /* "385.125 MHz" — integer math only, no %f (the firmware build
  * rejects float in variadic calls). */
 void gov_fmt_freq(char* dst, size_t size, uint32_t freq_hz);
@@ -145,6 +173,29 @@ size_t gov_build_steps(
  * seed + same input = same output, so Hop mode is host-testable.
  * Every step appears exactly once — only the order changes. */
 void gov_shuffle_steps(uint32_t* steps, size_t count, uint32_t seed);
+
+/* --- Manual tune helpers (v1.3, pure logic, host-testable) --- */
+
+/* Step size in Hz for a tune-step index (0..GOV_TUNE_STEP_COUNT-1):
+ * 0 = 10 kHz, 1 = 100 kHz, 2 = 1 MHz, 3 = 10 MHz. Out-of-range
+ * index returns the 100 kHz default. */
+uint32_t gov_tune_step_hz(size_t step_idx);
+
+/* Display label for a tune-step index: "10 kHz" / "100 kHz" /
+ * "1 MHz" / "10 MHz". Out-of-range index returns "100 kHz". */
+const char* gov_tune_step_label(size_t step_idx);
+
+/* Cycle a tune-step index by direction (+1 = next, -1 = previous),
+ * wrapping around the 4 sizes (10 kHz -> 100 kHz -> 1 MHz ->
+ * 10 MHz -> 10 kHz). */
+size_t gov_tune_step_cycle(size_t step_idx, int direction);
+
+/* Step a frequency by one tune step in a direction (+1 = up,
+ * -1 = down, anything else = no change). Clamped to
+ * GOV_TUNE_MIN_HZ..GOV_TUNE_MAX_HZ — at the top edge stepping
+ * up stays at 928 MHz, at the bottom edge stepping down stays
+ * at 300 MHz. Never wraps around. */
+uint32_t gov_tune_step_freq(uint32_t freq_hz, uint32_t step_hz, int direction);
 
 #ifdef __cplusplus
 }

@@ -26,8 +26,24 @@
  *  - 200 kHz steps: a narrowband signal sitting between steps can
  *    be missed. Speed/coverage trade-off, stated, not hidden.
  *
- * NOT TESTED ON REAL HARDWARE. Built and app-checked on the VM;
- * Anthony runs it on his Flipper first.
+ * v1.1 TESTED ON REAL HARDWARE Dec 1, 2026: 413.099 MHz
+ * Federal, SIGNAL, RSSI -80 dBm, 10 passes, WiFi devboard
+ * attached. That photo also exposed the Peak bug v1.2 fixes
+ * (Pk read -120 dBm because the peak was reset on every step).
+ *
+ * v1.2 — estimated range on the proximity bar (feet/miles,
+ * 5 W handheld reference, INT ~1/3 of EXT) + Peak fix: the
+ * peak is now per-pass / per-hold, reset only on scan start,
+ * group/UHF/mode change, or a new pass — never per step.
+ *
+ * v1.3 — manual Tune mode: park on ANY frequency in 300-928 MHz,
+ * not just the sweep's band steps. Up/Down steps by a selectable
+ * step (10 kHz / 100 kHz / 1 MHz / 10 MHz, Left/Right cycles it),
+ * OK locks the tuned frequency, Back leaves. If the firmware's
+ * is_frequency_valid refuses a frequency (stock HAL gaps, e.g.
+ * 348-387 MHz or 464-779 MHz), Tune shows INVALID and skips to
+ * the nearest valid step in the direction stepped — it never
+ * crashes and never parks the radio on a refused frequency.
  *
  * Radio path: the SDK's subghz device layer against the internal
  * CC1101 (subghz_device_cc1101_int), OOK 650 kHz preset (wide
@@ -89,6 +105,7 @@
 typedef enum {
     GovViewMenu,
     GovViewScan,
+    GovViewTune,
     GovViewInfo,
 } GovView;
 
@@ -104,12 +121,14 @@ typedef enum {
 
 /* Main-menu item indices — keep in sync with the submenu setup in
  * gov_scan_app_alloc() and gov_update_menu_labels(). */
-#define GOV_MENU_SCAN  0
-#define GOV_MENU_UHF   1
-#define GOV_MENU_MODE  2
-#define GOV_MENU_HITS  3
-#define GOV_MENU_ABOUT 4
-#define GOV_MENU_EXIT  5
+#define GOV_MENU_SCAN    0
+#define GOV_MENU_TUNE    1
+#define GOV_MENU_UHF     2
+#define GOV_MENU_MODE    3
+#define GOV_MENU_ANTENNA 4
+#define GOV_MENU_HITS    5
+#define GOV_MENU_ABOUT   6
+#define GOV_MENU_EXIT    7
 
 typedef struct {
     uint32_t freq_hz;
@@ -124,6 +143,7 @@ typedef struct {
     Submenu* submenu;
     TextBox* text_box;
     View* scan_view;
+    View* tune_view;
     FuriTimer* timer;
     NotificationApp* notification;
     Storage* storage;
@@ -137,6 +157,11 @@ typedef struct {
     GovRadioError radio_error;
     bool uhf_enabled; /* 450-512 MHz band in the sweep, default ON */
     GovScanMode scan_mode; /* Sweep (sequential) or Hop (shuffled) */
+    bool antenna_ext; /* range scale in use: false = internal PCB
+                         antenna, true = external CC1101 */
+    bool antenna_manual; /* true once the user toggles Antenna in
+                            the menu — then the probe no longer
+                            overrides the choice on scan start */
     bool ext_detected; /* an external CC1101 answered the probe */
     char device_name[16]; /* "cc1101_int" — what we are scanning with */
     const SubGhzDevice* radio_dev; /* internal CC1101, via registry */
@@ -153,6 +178,23 @@ typedef struct {
     uint32_t hold_freq_hz;
     GovLevel level;
     GovLevel prev_level;
+
+    /* Manual Tune mode (v1.3). tune_freq_hz is the frequency the
+     * radio is actually parked on; tune_target_hz is the frequency
+     * the user last stepped to — the two differ while the target
+     * is INVALID (refused by the firmware), when the radio stays
+     * on the last valid frequency and the screen shows the target
+     * with INVALID. tune_active is true only while the Tune view
+     * is entered, so the shared 30 ms timer knows which view to
+     * feed. tune_step_idx indexes gov_tune_step_hz() (default
+     * 100 kHz). tune_locked: OK locks the tuned frequency — while
+     * locked, Up/Down/Left/Right do nothing until OK unlocks. */
+    bool tune_active;
+    uint32_t tune_freq_hz;
+    uint32_t tune_target_hz;
+    size_t tune_step_idx;
+    bool tune_locked;
+    bool tune_invalid;
 
     uint32_t tick;
     uint32_t last_beep_tick;
@@ -182,11 +224,34 @@ typedef struct {
     GovRadioError radio_error;
     bool uhf_enabled;
     GovScanMode scan_mode;
+    bool antenna_ext;
     bool ext_detected;
     int8_t threshold;
     GovGroup group;
     uint32_t sweeps;
 } GovScanModel;
+
+/* Tune view model (locking, same pattern as the scan model).
+ * freq_hz is the frequency the radio is parked on; target_hz is
+ * what the user stepped to — they differ while the target is
+ * INVALID (see the app-struct comment). */
+typedef struct {
+    GovScanApp* app;
+    uint32_t freq_hz;
+    uint32_t target_hz;
+    size_t step_idx;
+    bool locked;
+    bool invalid;
+    float rssi;
+    float peak;
+    GovLevel level;
+    bool muted;
+    bool radio_ok;
+    GovRadioError radio_error;
+    bool antenna_ext;
+    bool ext_detected;
+    int8_t threshold;
+} GovTuneModel;
 
 /* Short beep, radar-detector style. Rate (not pitch) carries the
  * proximity info — faster beep = stronger signal. */
@@ -287,7 +352,11 @@ static void gov_set_freq(GovScanApp* app, uint32_t freq_hz) {
     subghz_devices_flush_rx(app->radio_dev);
     subghz_devices_set_rx(app->radio_dev);
     app->cur_freq_hz = actual;
-    app->peak_rssi = -120.0f;
+    /* v1.2 PEAK FIX: do NOT reset the peak here. v1.1 reset it on
+     * every step, so Pk always read -120 dBm on the live photo.
+     * The peak is per-pass / per-hold now: reset only in
+     * gov_scan_start(), gov_rebuild_steps(), and on a pass wrap
+     * in gov_advance(). */
 }
 
 static uint32_t gov_hop_seed(GovScanApp* app) {
@@ -309,6 +378,9 @@ static void gov_rebuild_steps(GovScanApp* app) {
         &app->skipped);
     app->step_idx = 0;
     app->sweep_count = 0;
+    /* New step list (group / UHF / mode changed): fresh pass,
+     * so the per-pass peak restarts here — not per step. */
+    app->peak_rssi = -120.0f;
     if(app->scan_mode == GovScanModeHop && app->step_count > 1) {
         gov_shuffle_steps(app->steps, app->step_count, gov_hop_seed(app));
     }
@@ -323,6 +395,8 @@ static void gov_advance(GovScanApp* app) {
     if(app->step_idx >= app->step_count) {
         app->step_idx = 0;
         app->sweep_count++;
+        /* New pass: the per-pass peak restarts here. */
+        app->peak_rssi = -120.0f;
         /* Hop mode: a fresh shuffle every pass, so the visit order
          * never settles into a pattern a hopper could dodge. */
         if(app->scan_mode == GovScanModeHop && app->step_count > 1) {
@@ -448,6 +522,7 @@ static void gov_push_model(GovScanApp* app) {
             model->radio_error = app->radio_error;
             model->uhf_enabled = app->uhf_enabled;
             model->scan_mode = app->scan_mode;
+            model->antenna_ext = app->antenna_ext;
             model->ext_detected = app->ext_detected;
             model->threshold = app->threshold_dbm;
             model->group = app->group;
@@ -456,11 +531,20 @@ static void gov_push_model(GovScanApp* app) {
         true);
 }
 
+/* Push app state into the tune view model (same pattern as
+ * gov_push_model, for the Tune view). Declared here because the
+ * timer needs it; defined with the Tune view below. */
+static void gov_push_tune_model(GovScanApp* app);
+
 static void gov_timer_callback(void* context) {
     GovScanApp* app = context;
     app->tick++;
     if(!app->radio_ok || !app->radio_on) {
-        gov_push_model(app);
+        if(app->tune_active) {
+            gov_push_tune_model(app);
+        } else {
+            gov_push_model(app);
+        }
         return;
     }
 
@@ -470,6 +554,19 @@ static void gov_timer_callback(void* context) {
     app->cur_rssi = rssi;
     app->level = gov_proximity_level(rssi);
 
+    if(app->tune_active) {
+        /* Tune mode: parked on one frequency, keep sampling it.
+         * Same beep / vibrate / hit-logging as scan hold mode,
+         * just without stepping — the user picks the frequency. */
+        if(rssi > app->peak_rssi) app->peak_rssi = rssi;
+        if(rssi >= (float)app->threshold_dbm) {
+            gov_register_hit(app, app->tune_freq_hz, rssi);
+        }
+        gov_beep_and_vibro(app);
+        gov_push_tune_model(app);
+        return;
+    }
+
     if(app->hold) {
         /* Parked on one frequency: keep sampling it. */
         if(rssi > app->peak_rssi) app->peak_rssi = rssi;
@@ -477,6 +574,10 @@ static void gov_timer_callback(void* context) {
             gov_register_hit(app, app->hold_freq_hz, rssi);
         }
     } else {
+        /* Per-pass peak: strongest RSSI seen anywhere in this
+         * pass, even below the hit threshold — this is what Pk
+         * on the scan screen shows in v1.2. */
+        if(rssi > app->peak_rssi) app->peak_rssi = rssi;
         if(rssi >= (float)app->threshold_dbm) {
             gov_register_hit(app, app->cur_freq_hz, rssi);
         }
@@ -556,9 +657,11 @@ static void gov_scan_draw(Canvas* canvas, void* context) {
     canvas_draw_str(canvas, 2, 9, buf);
     if(model->muted) {
         canvas_draw_str(canvas, 104, 9, "MUTE");
-    } else if(model->ext_detected) {
-        /* External CC1101 attached (GovScan still uses internal). */
-        canvas_draw_str(canvas, 104, 9, "EXT");
+    } else {
+        /* Antenna scale in use for the range estimate: INT =
+         * internal PCB antenna, EXT = external CC1101. GovScan
+         * still scans with the internal radio either way. */
+        canvas_draw_str(canvas, 104, 9, model->antenna_ext ? "EXT" : "INT");
     }
 
     /* Line 2: big proximity label. */
@@ -570,7 +673,9 @@ static void gov_scan_draw(Canvas* canvas, void* context) {
     uint8_t fill = gov_rssi_to_bar(model->rssi, 122);
     if(fill > 0) canvas_draw_box(canvas, 3, 28, fill, 5);
 
-    /* Line 3: RSSI + peak. */
+    /* Line 3: RSSI + peak. Peak is per-pass / per-hold in v1.2
+     * (strongest RSSI seen this pass), so it finally means
+     * something — v1.1 reset it on every step and it read -120. */
     canvas_set_font(canvas, FontSecondary);
     char rssi_buf[16], peak_buf[16];
     gov_fmt_rssi(rssi_buf, sizeof(rssi_buf), model->rssi);
@@ -578,22 +683,34 @@ static void gov_scan_draw(Canvas* canvas, void* context) {
     snprintf(buf, sizeof(buf), "RSSI %s   Pk %s", rssi_buf, peak_buf);
     canvas_draw_str(canvas, 2, 45, buf);
 
-    /* Line 4: status — HOLD, or the current visit order. */
+    /* Line 4: estimated range, on the bar screen, next to the
+     * RSSI — feet close, miles far, never metres. Reference: a
+     * strong 5 W handheld; a weak 10 mW fob reads the same RSSI
+     * much closer (see README). INT/EXT says which scale is
+     * active. HOLD replaces the visit order while parked. */
+    char range_buf[16];
+    gov_range_estimate(range_buf, sizeof(range_buf), model->rssi, model->antenna_ext);
     snprintf(
         buf,
         sizeof(buf),
-        "%s %s thr %d  #%lu",
+        "%s EST %s %s",
         model->hold ? "HOLD" : gov_mode_label(model->scan_mode),
-        gov_group_label(model->group),
-        model->threshold,
-        (unsigned long)model->sweeps);
+        range_buf,
+        model->antenna_ext ? "EXT" : "INT");
     canvas_draw_str(canvas, 2, 55, buf);
 
-    /* Line 5: key hints + whether the UHF 450-512 band is in. */
+    /* Line 5: band group + threshold + UHF state (live state
+     * the user just set). Key hints live in About & Limits. */
     if(model->hold) {
         canvas_draw_str(canvas, 2, 64, "Any key resumes sweep");
     } else {
-        snprintf(buf, sizeof(buf), "UHF %s L/R band U/D thr", model->uhf_enabled ? "ON" : "OFF");
+        snprintf(
+            buf,
+            sizeof(buf),
+            "%s thr %d  UHF %s",
+            gov_group_label(model->group),
+            model->threshold,
+            model->uhf_enabled ? "ON" : "OFF");
         canvas_draw_str(canvas, 2, 64, buf);
     }
 }
@@ -688,6 +805,12 @@ static bool gov_scan_start(GovScanApp* app) {
     for(int attempt = 0; attempt < 2 && !app->radio_ok; attempt++) {
         if(attempt > 0) furi_delay_ms(200);
         if(gov_radio_start(app)) {
+            /* Antenna default: the external probe decides, unless
+             * the user already picked INT/EXT in the menu — then
+             * their choice wins and the probe never overrides it. */
+            if(!app->antenna_manual) {
+                app->antenna_ext = app->ext_detected;
+            }
             gov_rebuild_steps(app);
             if(app->step_count == 0) {
                 /* Region / HAL refused every frequency in this group. */
@@ -720,6 +843,329 @@ static void gov_scan_exit(void* context) {
 }
 
 static uint32_t gov_scan_previous(void* context) {
+    (void)context;
+    return GovViewMenu;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tune view (v1.3) — park on any frequency in 300-928 MHz           */
+/* ------------------------------------------------------------------ */
+
+static void gov_push_tune_model(GovScanApp* app) {
+    with_view_model(
+        app->tune_view,
+        GovTuneModel * model,
+        {
+            model->freq_hz = app->tune_freq_hz;
+            model->target_hz = app->tune_target_hz;
+            model->step_idx = app->tune_step_idx;
+            model->locked = app->tune_locked;
+            model->invalid = app->tune_invalid;
+            model->rssi = app->cur_rssi;
+            model->peak = app->peak_rssi;
+            model->level = app->level;
+            model->muted = app->muted;
+            model->radio_ok = app->radio_ok;
+            model->radio_error = app->radio_error;
+            model->antenna_ext = app->antenna_ext;
+            model->ext_detected = app->ext_detected;
+            model->threshold = app->threshold_dbm;
+        },
+        true);
+}
+
+/* Park the radio on a frequency the firmware has already accepted.
+ * Same idle -> set -> flush -> RX order as gov_set_freq(). The
+ * peak is per tuned frequency: it restarts here, so Pk shows the
+ * strongest RSSI on the frequency currently parked on. */
+static void gov_tune_set_freq(GovScanApp* app, uint32_t freq_hz) {
+    subghz_devices_idle(app->radio_dev);
+    uint32_t actual = subghz_devices_set_frequency(app->radio_dev, freq_hz);
+    subghz_devices_flush_rx(app->radio_dev);
+    subghz_devices_set_rx(app->radio_dev);
+    app->tune_freq_hz = actual;
+    app->tune_target_hz = actual;
+    app->cur_freq_hz = actual;
+    app->peak_rssi = -120.0f;
+}
+
+/* Step to a target frequency, honouring the firmware's validity
+ * check. If the direct target is refused, walk in the stepping
+ * direction (by the current step size) to the nearest valid
+ * frequency and park there instead — the radio is never parked
+ * on a refused frequency. tune_invalid is set when the direct
+ * target was refused (even though we skipped past it), and
+ * tune_target_hz keeps the refused target so the screen can
+ * show what was skipped. Returns true if the radio parked
+ * somewhere (valid), false if no valid frequency exists in
+ * that direction up to the band edge — then the radio stays
+ * parked where it was and tune_invalid stays set. */
+static bool gov_tune_apply(GovScanApp* app, uint32_t target_hz, int direction) {
+    uint32_t target = target_hz;
+    if(target < GOV_TUNE_MIN_HZ) target = GOV_TUNE_MIN_HZ;
+    if(target > GOV_TUNE_MAX_HZ) target = GOV_TUNE_MAX_HZ;
+    app->tune_target_hz = target;
+    if(gov_freq_valid(target, app)) {
+        gov_tune_set_freq(app, target);
+        app->tune_invalid = false;
+        return true;
+    }
+    /* Direct target refused: walk in the stepping direction to
+     * the nearest valid step. direction 0 (no step) walks up. */
+    int dir = (direction != 0) ? direction : 1;
+    uint32_t step = gov_tune_step_hz(app->tune_step_idx);
+    int64_t f = (int64_t)target;
+    while(true) {
+        f += (int64_t)dir * (int64_t)step;
+        if(f < (int64_t)GOV_TUNE_MIN_HZ || f > (int64_t)GOV_TUNE_MAX_HZ) break;
+        if(gov_freq_valid((uint32_t)f, app)) {
+            app->tune_invalid = true;
+            gov_tune_set_freq(app, (uint32_t)f);
+            /* gov_tune_set_freq overwrote tune_target_hz with the
+             * parked frequency; restore the refused target so the
+             * screen can show what was skipped. */
+            app->tune_target_hz = target;
+            return true;
+        }
+    }
+    app->tune_invalid = true;
+    return false;
+}
+
+/* Park on the starting frequency for Tune mode. If it is refused,
+ * search forwards first, then backwards, for the nearest valid
+ * frequency (same step size). Falls back to 433.92 MHz, which is
+ * valid on every firmware's HAL ranges. */
+static void gov_tune_resolve_start(GovScanApp* app, uint32_t start_hz) {
+    uint32_t step = gov_tune_step_hz(app->tune_step_idx);
+    if(gov_tune_apply(app, start_hz, 1)) return;
+    /* Forwards found nothing: try backwards from the start. */
+    app->tune_target_hz = start_hz;
+    int64_t f = (int64_t)start_hz;
+    while(true) {
+        f -= (int64_t)step;
+        if(f < (int64_t)GOV_TUNE_MIN_HZ) break;
+        if(gov_freq_valid((uint32_t)f, app)) {
+            app->tune_invalid = true;
+            gov_tune_set_freq(app, (uint32_t)f);
+            app->tune_target_hz = start_hz;
+            return;
+        }
+    }
+    /* Nothing valid either way (cannot happen with the stock HAL
+     * ranges, but never leave the radio unparked): 433.92 MHz. */
+    gov_tune_set_freq(app, GOV_TUNE_DEFAULT_HZ);
+    app->tune_invalid = false;
+}
+
+static bool gov_tune_start(GovScanApp* app) {
+    app->level = GovLevelCold;
+    app->prev_level = GovLevelCold;
+    app->cur_rssi = -120.0f;
+    app->peak_rssi = -120.0f;
+    app->radio_ok = false;
+    app->tune_locked = false;
+    app->tune_invalid = false;
+    for(int attempt = 0; attempt < 2 && !app->radio_ok; attempt++) {
+        if(attempt > 0) furi_delay_ms(200);
+        if(gov_radio_start(app)) {
+            if(!app->antenna_manual) {
+                app->antenna_ext = app->ext_detected;
+            }
+            /* Starting frequency: the last swept/held frequency
+             * if there is one, otherwise 433.92 MHz. */
+            uint32_t start = GOV_TUNE_DEFAULT_HZ;
+            if(app->hold_freq_hz != 0) {
+                start = app->hold_freq_hz;
+            } else if(app->cur_freq_hz != 0) {
+                start = app->cur_freq_hz;
+            }
+            gov_tune_resolve_start(app, start);
+            app->radio_ok = true;
+        }
+    }
+    gov_push_tune_model(app);
+    if(app->radio_ok) {
+        furi_timer_start(app->timer, furi_ms_to_ticks(GOV_TIMER_MS));
+    }
+    return app->radio_ok;
+}
+
+static void gov_tune_draw(Canvas* canvas, void* context) {
+    GovTuneModel* model = context;
+    canvas_clear(canvas);
+    canvas_set_color(canvas, ColorBlack);
+
+    if(!model->radio_ok) {
+        /* Same three error screens as the scan view; OK retries. */
+        switch(model->radio_error) {
+        case GovRadioNoDevice:
+            canvas_set_font(canvas, FontPrimary);
+            canvas_draw_str(canvas, 2, 14, "NO RADIO");
+            canvas_set_font(canvas, FontSecondary);
+            canvas_draw_str(canvas, 2, 26, "No CC1101 found in");
+            canvas_draw_str(canvas, 2, 36, "the radio registry.");
+            canvas_draw_str(canvas, 2, 46, "Reboot the Flipper,");
+            canvas_draw_str(canvas, 2, 56, "then try again.");
+            break;
+        case GovRadioNoFrequencies:
+            canvas_set_font(canvas, FontPrimary);
+            canvas_draw_str(canvas, 2, 14, "NO FREQUENCIES");
+            canvas_set_font(canvas, FontSecondary);
+            canvas_draw_str(canvas, 2, 26, "Region / HAL refused");
+            canvas_draw_str(canvas, 2, 36, "every step in this");
+            canvas_draw_str(canvas, 2, 46, "group. Try another");
+            canvas_draw_str(canvas, 2, 56, "group, or enable UHF.");
+            break;
+        case GovRadioBeginFailed:
+        case GovRadioOk:
+        default:
+            canvas_set_font(canvas, FontPrimary);
+            canvas_draw_str(canvas, 2, 14, "RADIO BUSY");
+            canvas_set_font(canvas, FontSecondary);
+            canvas_draw_str(canvas, 2, 26, "Another app holds the");
+            canvas_draw_str(canvas, 2, 36, "Sub-GHz radio. Back");
+            canvas_draw_str(canvas, 2, 46, "out, close SubGHz");
+            canvas_draw_str(canvas, 2, 56, "apps, then retry.");
+            break;
+        }
+        canvas_draw_str(canvas, 2, 64, "OK = retry");
+        return;
+    }
+
+    /* Line 1: parked frequency + band (the frequency the radio is
+     * actually on — when a step was skipped, that is the nearest
+     * valid frequency past the refused target, not the target). */
+    canvas_set_font(canvas, FontSecondary);
+    char buf[64];
+    char freq_buf[24];
+    gov_fmt_freq(freq_buf, sizeof(freq_buf), model->freq_hz);
+    const GovBand* band = gov_band_for_freq(model->freq_hz);
+    snprintf(buf, sizeof(buf), "%s %s", freq_buf, band ? band->short_name : "TUNE");
+    canvas_draw_str(canvas, 2, 9, buf);
+    if(model->muted) {
+        canvas_draw_str(canvas, 104, 9, "MUTE");
+    } else {
+        canvas_draw_str(canvas, 104, 9, model->antenna_ext ? "EXT" : "INT");
+    }
+
+    /* Line 2: big proximity label. */
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 2, 23, gov_level_label(model->level));
+
+    /* Bar: RSSI -100..-30 dBm mapped to 0..122 px. */
+    canvas_draw_frame(canvas, 2, 27, 124, 7);
+    uint8_t fill = gov_rssi_to_bar(model->rssi, 122);
+    if(fill > 0) canvas_draw_box(canvas, 3, 28, fill, 5);
+
+    /* Line 3: RSSI + peak (peak is per tuned frequency here). */
+    canvas_set_font(canvas, FontSecondary);
+    char rssi_buf[16], peak_buf[16];
+    gov_fmt_rssi(rssi_buf, sizeof(rssi_buf), model->rssi);
+    gov_fmt_rssi(peak_buf, sizeof(peak_buf), model->peak);
+    snprintf(buf, sizeof(buf), "RSSI %s   Pk %s", rssi_buf, peak_buf);
+    canvas_draw_str(canvas, 2, 45, buf);
+
+    /* Line 4: TUNE / LOCK + estimated range + antenna scale.
+     * Same EST brackets as the scan screen (5 W reference,
+     * feet close / miles far). */
+    char range_buf[16];
+    gov_range_estimate(range_buf, sizeof(range_buf), model->rssi, model->antenna_ext);
+    snprintf(
+        buf,
+        sizeof(buf),
+        "%s EST %s %s",
+        model->locked ? "LOCK" : "TUNE",
+        range_buf,
+        model->antenna_ext ? "EXT" : "INT");
+    canvas_draw_str(canvas, 2, 55, buf);
+
+    /* Line 5: step size + what the keys do. While locked, only
+     * OK (unlock) works — Up/Down/Left/Right are ignored. If the
+     * last step skipped a refused frequency, say what it was. */
+    if(model->invalid) {
+        char target_buf[24];
+        gov_fmt_freq(target_buf, sizeof(target_buf), model->target_hz);
+        snprintf(buf, sizeof(buf), "INVALID %s skipped", target_buf);
+        canvas_draw_str(canvas, 2, 64, buf);
+    } else if(model->locked) {
+        canvas_draw_str(canvas, 2, 64, "LOCKED - OK to unlock");
+    } else {
+        snprintf(buf, sizeof(buf), "STEP %s  U/D tune", gov_tune_step_label(model->step_idx));
+        canvas_draw_str(canvas, 2, 64, buf);
+    }
+}
+
+static bool gov_tune_input(InputEvent* event, void* context) {
+    GovScanApp* app = context;
+
+    /* Radio failed to start: the only useful key is OK = retry. */
+    if(!app->radio_ok) {
+        bool press = (event->type == InputTypeShort || event->type == InputTypeRepeat);
+        if(press && event->key == InputKeyOk) {
+            gov_tune_start(app);
+            return true;
+        }
+        return false;
+    }
+
+    /* Long OK = mute toggle (works locked or not). */
+    if(event->type == InputTypeLong && event->key == InputKeyOk) {
+        app->muted = !app->muted;
+        return true;
+    }
+
+    bool press = (event->type == InputTypeShort || event->type == InputTypeRepeat);
+    if(!press) return false;
+
+    if(event->key == InputKeyOk) {
+        /* OK locks / unlocks the tuned frequency. */
+        app->tune_locked = !app->tune_locked;
+        gov_push_tune_model(app);
+        return true;
+    }
+
+    /* While locked, tuning keys do nothing until OK unlocks.
+     * (Long OK mute and Back still work — they are handled
+     * above / by the view's previous callback.) */
+    if(app->tune_locked) return true;
+
+    if(event->key == InputKeyUp || event->key == InputKeyDown) {
+        /* Step from the last target, not from the parked
+         * frequency: after a skipped INVALID step the target
+         * is the refused frequency, so the next press keeps
+         * walking in the same direction instead of re-trying
+         * the same refused step. */
+        int dir = (event->key == InputKeyUp) ? 1 : -1;
+        uint32_t target =
+            gov_tune_step_freq(app->tune_target_hz, gov_tune_step_hz(app->tune_step_idx), dir);
+        gov_tune_apply(app, target, dir);
+        gov_push_tune_model(app);
+        return true;
+    }
+    if(event->key == InputKeyLeft || event->key == InputKeyRight) {
+        int dir = (event->key == InputKeyRight) ? 1 : -1;
+        app->tune_step_idx = gov_tune_step_cycle(app->tune_step_idx, dir);
+        gov_push_tune_model(app);
+        return true;
+    }
+    return false;
+}
+
+static void gov_tune_enter(void* context) {
+    GovScanApp* app = context;
+    app->tune_active = true;
+    gov_tune_start(app);
+}
+
+static void gov_tune_exit(void* context) {
+    GovScanApp* app = context;
+    app->tune_active = false;
+    furi_timer_stop(app->timer);
+    gov_radio_stop(app);
+}
+
+static uint32_t gov_tune_previous(void* context) {
     (void)context;
     return GovViewMenu;
 }
@@ -774,7 +1220,7 @@ static void gov_show_hits(GovScanApp* app) {
     view_dispatcher_switch_to_view(app->view_dispatcher, GovViewInfo);
 }
 
-static const char* gov_about_text = "GovScan v1.1\n"
+static const char* gov_about_text = "GovScan v1.3\n"
                                     "\n"
                                     "PASSIVE ONLY. Receive\n"
                                     "/ RSSI only. This app\n"
@@ -785,6 +1231,48 @@ static const char* gov_about_text = "GovScan v1.1\n"
                                     "that energy is present\n"
                                     "on a frequency, and how\n"
                                     "strong it is.\n"
+                                    "\n"
+                                    "TUNE MODE (menu)\n"
+                                    "Park on ANY frequency\n"
+                                    "in 300-928 MHz, not\n"
+                                    "just the sweep steps.\n"
+                                    "Starts on the last\n"
+                                    "swept/held frequency,\n"
+                                    "or 433.92 MHz.\n"
+                                    "Up/Down: step by the\n"
+                                    "step size (hold to\n"
+                                    "keep stepping).\n"
+                                    "Left/Right: step size\n"
+                                    "10 kHz / 100 kHz /\n"
+                                    "1 MHz / 10 MHz.\n"
+                                    "OK: LOCK the tuned\n"
+                                    "frequency — tuning\n"
+                                    "keys do nothing while\n"
+                                    "locked. OK again to\n"
+                                    "unlock. Long OK: mute.\n"
+                                    "If a frequency is\n"
+                                    "refused by the radio\n"
+                                    "(stock HAL gaps like\n"
+                                    "348-387 MHz), the\n"
+                                    "screen shows INVALID\n"
+                                    "and skips to the\n"
+                                    "nearest valid step in\n"
+                                    "that direction. At\n"
+                                    "300 / 928 MHz it\n"
+                                    "stops — never wraps.\n"
+                                    "\n"
+                                    "RANGE ESTIMATE\n"
+                                    "On the scan screen:\n"
+                                    "EST <100ft etc. Rough\n"
+                                    "bracket for a strong\n"
+                                    "5W handheld — NOT\n"
+                                    "exact distance. A weak\n"
+                                    "fob reads the same\n"
+                                    "RSSI much closer.\n"
+                                    "Menu Antenna INT/EXT\n"
+                                    "picks the scale: EXT\n"
+                                    "is ~3x INT. Walls and\n"
+                                    "terrain move it too.\n"
                                     "\n"
                                     "BANDS SCANNED\n"
                                     "315 MHz spot\n"
@@ -841,9 +1329,15 @@ static const char* gov_about_text = "GovScan v1.1\n"
                                     "VERY CLOSE.\n"
                                     "Menu: Exit releases\n"
                                     "the radio cleanly.\n"
-                                    "EXT tag = external\n"
-                                    "CC1101 attached; app\n"
-                                    "still uses internal.\n"
+                                    "Antenna INT/EXT: the\n"
+                                    "range scale. EXT is\n"
+                                    "picked automatically\n"
+                                    "if a CC1101 is found,\n"
+                                    "until you change it.\n"
+                                    "App still scans with\n"
+                                    "the internal radio.\n"
+                                    "Pk = strongest RSSI\n"
+                                    "this pass / hold.\n"
                                     "\n"
                                     "IF IT SAYS BUSY\n"
                                     "v1.0 always said this\n"
@@ -860,11 +1354,15 @@ static const char* gov_about_text = "GovScan v1.1\n"
                                     "/ext/apps_data/\n"
                                     "gov_scan/hits.log\n"
                                     "\n"
-                                    "NOT TESTED on real\n"
-                                    "hardware yet. Built\n"
-                                    "and app-checked on a\n"
-                                    "VM. Run it on your\n"
-                                    "Flipper first.\n";
+                                    "TESTED v1.1 on real\n"
+                                    "hardware Dec 1 2026:\n"
+                                    "413.099 MHz Federal,\n"
+                                    "SIGNAL, -80 dBm.\n"
+                                    "v1.2 adds the range\n"
+                                    "estimate + Peak fix.\n"
+                                    "v1.3 adds Tune mode:\n"
+                                    "hold any frequency\n"
+                                    "in 300-928 MHz.\n";
 
 static void gov_show_about(GovScanApp* app) {
     app->info_return_view = GovViewMenu;
@@ -884,24 +1382,36 @@ static uint32_t gov_info_previous(void* context) {
 /* ------------------------------------------------------------------ */
 
 /* Keep the toggle items' labels in step with the state, so the
- * menu itself shows what is on: "450-512 MHz: ON" / "Scan: HOP". */
+ * menu itself shows what is on: "450-512 MHz: ON" / "Scan: HOP"
+ * / "Antenna: EXT". */
 static void gov_update_menu_labels(GovScanApp* app) {
     char buf[32];
     snprintf(buf, sizeof(buf), "450-512 MHz: %s", app->uhf_enabled ? "ON" : "OFF");
     submenu_change_item_label(app->submenu, GOV_MENU_UHF, buf);
     snprintf(buf, sizeof(buf), "Scan: %s", gov_mode_label(app->scan_mode));
     submenu_change_item_label(app->submenu, GOV_MENU_MODE, buf);
+    snprintf(buf, sizeof(buf), "Antenna: %s", app->antenna_ext ? "EXT" : "INT");
+    submenu_change_item_label(app->submenu, GOV_MENU_ANTENNA, buf);
 }
 
 static void gov_submenu_callback(void* context, uint32_t index) {
     GovScanApp* app = context;
     if(index == GOV_MENU_SCAN) {
         view_dispatcher_switch_to_view(app->view_dispatcher, GovViewScan);
+    } else if(index == GOV_MENU_TUNE) {
+        view_dispatcher_switch_to_view(app->view_dispatcher, GovViewTune);
     } else if(index == GOV_MENU_UHF) {
         app->uhf_enabled = !app->uhf_enabled;
         gov_update_menu_labels(app);
     } else if(index == GOV_MENU_MODE) {
         app->scan_mode = (GovScanMode)((app->scan_mode + 1) % GovScanModeCount);
+        gov_update_menu_labels(app);
+    } else if(index == GOV_MENU_ANTENNA) {
+        /* Range-estimate scale: INT = internal PCB antenna,
+         * EXT = external CC1101 + real antenna (~3x the range).
+         * Once the user picks, the probe stops overriding it. */
+        app->antenna_ext = !app->antenna_ext;
+        app->antenna_manual = true;
         gov_update_menu_labels(app);
     } else if(index == GOV_MENU_HITS) {
         gov_show_hits(app);
@@ -935,6 +1445,9 @@ static GovScanApp* gov_scan_app_alloc(void) {
     app->muted = false;
     app->uhf_enabled = true; /* 450-512 MHz in the sweep by default */
     app->scan_mode = GovScanModeSweep;
+    app->tune_step_idx = 1; /* Tune step default: 100 kHz */
+    app->tune_freq_hz = 0;
+    app->tune_target_hz = 0;
     app->radio_error = GovRadioOk;
     app->cur_rssi = -120.0f;
     app->peak_rssi = -120.0f;
@@ -955,8 +1468,10 @@ static GovScanApp* gov_scan_app_alloc(void) {
 
     app->submenu = submenu_alloc();
     submenu_add_item(app->submenu, "Start Scan", GOV_MENU_SCAN, gov_submenu_callback, app);
+    submenu_add_item(app->submenu, "Tune Frequency", GOV_MENU_TUNE, gov_submenu_callback, app);
     submenu_add_item(app->submenu, "450-512 MHz: ON", GOV_MENU_UHF, gov_submenu_callback, app);
     submenu_add_item(app->submenu, "Scan: SWEEP", GOV_MENU_MODE, gov_submenu_callback, app);
+    submenu_add_item(app->submenu, "Antenna: INT", GOV_MENU_ANTENNA, gov_submenu_callback, app);
     submenu_add_item(app->submenu, "Recent Hits", GOV_MENU_HITS, gov_submenu_callback, app);
     submenu_add_item(app->submenu, "About & Limits", GOV_MENU_ABOUT, gov_submenu_callback, app);
     submenu_add_item(app->submenu, "Exit", GOV_MENU_EXIT, gov_submenu_callback, app);
@@ -974,6 +1489,18 @@ static GovScanApp* gov_scan_app_alloc(void) {
     view_set_enter_callback(app->scan_view, gov_scan_enter);
     view_set_exit_callback(app->scan_view, gov_scan_exit);
     view_dispatcher_add_view(app->view_dispatcher, GovViewScan, app->scan_view);
+
+    /* Tune view. */
+    app->tune_view = view_alloc();
+    view_allocate_model(app->tune_view, ViewModelTypeLocking, sizeof(GovTuneModel));
+    with_view_model(app->tune_view, GovTuneModel * model, { model->app = app; }, false);
+    view_set_context(app->tune_view, app);
+    view_set_draw_callback(app->tune_view, gov_tune_draw);
+    view_set_input_callback(app->tune_view, gov_tune_input);
+    view_set_previous_callback(app->tune_view, gov_tune_previous);
+    view_set_enter_callback(app->tune_view, gov_tune_enter);
+    view_set_exit_callback(app->tune_view, gov_tune_exit);
+    view_dispatcher_add_view(app->view_dispatcher, GovViewTune, app->tune_view);
 
     /* Text box view, shared by Hits and About. */
     app->text_box = text_box_alloc();
@@ -994,9 +1521,11 @@ static void gov_scan_app_free(GovScanApp* app) {
 
     view_dispatcher_remove_view(app->view_dispatcher, GovViewMenu);
     view_dispatcher_remove_view(app->view_dispatcher, GovViewScan);
+    view_dispatcher_remove_view(app->view_dispatcher, GovViewTune);
     view_dispatcher_remove_view(app->view_dispatcher, GovViewInfo);
     submenu_free(app->submenu);
     view_free(app->scan_view);
+    view_free(app->tune_view);
     text_box_free(app->text_box);
     view_dispatcher_free(app->view_dispatcher);
     furi_record_close(RECORD_STORAGE);

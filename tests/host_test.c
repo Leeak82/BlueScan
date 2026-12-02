@@ -90,6 +90,61 @@ int main(void) {
     CHECK(gov_beep_interval_ms(GovLevelHot) == 250, "hot 250 ms");
     CHECK(gov_beep_interval_ms(GovLevelVeryClose) == 120, "very close 120 ms");
 
+    /* Range estimate — imperial only, feet close / miles far,
+     * 5 W handheld reference. The live v1.1 photo was -80 dBm:
+     * INT "0.6-3mi", EXT "2-6mi". */
+    char range[16];
+    gov_range_estimate(range, sizeof(range), -80.0f, false);
+    CHECK(strcmp(range, "0.6-3mi") == 0, "-80 INT is 0.6-3mi");
+    gov_range_estimate(range, sizeof(range), -80.0f, true);
+    CHECK(strcmp(range, "2-6mi") == 0, "-80 EXT is 2-6mi");
+    /* Boundaries follow the proximity levels exactly. */
+    gov_range_estimate(range, sizeof(range), -44.0f, false);
+    CHECK(strcmp(range, "<100ft") == 0, "-44 INT <100ft");
+    gov_range_estimate(range, sizeof(range), -44.0f, true);
+    CHECK(strcmp(range, "<300ft") == 0, "-44 EXT <300ft");
+    gov_range_estimate(range, sizeof(range), -45.0f, false);
+    CHECK(strcmp(range, "100-500ft") == 0, "-45 INT 100-500ft");
+    gov_range_estimate(range, sizeof(range), -45.0f, true);
+    CHECK(strcmp(range, "300ft-0.3mi") == 0, "-45 EXT 300ft-0.3mi");
+    gov_range_estimate(range, sizeof(range), -60.0f, false);
+    CHECK(strcmp(range, "100-500ft") == 0, "-60 INT 100-500ft");
+    gov_range_estimate(range, sizeof(range), -61.0f, false);
+    CHECK(strcmp(range, "500ft-0.6mi") == 0, "-61 INT 500ft-0.6mi");
+    gov_range_estimate(range, sizeof(range), -61.0f, true);
+    CHECK(strcmp(range, "0.3-2mi") == 0, "-61 EXT 0.3-2mi");
+    gov_range_estimate(range, sizeof(range), -75.0f, false);
+    CHECK(strcmp(range, "500ft-0.6mi") == 0, "-75 INT 500ft-0.6mi");
+    gov_range_estimate(range, sizeof(range), -76.0f, false);
+    CHECK(strcmp(range, "0.6-3mi") == 0, "-76 INT 0.6-3mi");
+    gov_range_estimate(range, sizeof(range), -90.0f, false);
+    CHECK(strcmp(range, "0.6-3mi") == 0, "-90 INT 0.6-3mi");
+    gov_range_estimate(range, sizeof(range), -91.0f, false);
+    CHECK(strcmp(range, "3+mi") == 0, "-91 INT 3+mi");
+    gov_range_estimate(range, sizeof(range), -91.0f, true);
+    CHECK(strcmp(range, "6+mi") == 0, "-91 EXT 6+mi");
+    /* EXT is always the farther bracket for the same RSSI, and
+     * every string is short enough for the 128 px scan screen
+     * (longest is 11 chars: "500ft-0.6mi" / "300ft-0.3mi";
+     * the full status line is 25 chars, the same width as
+     * v1.1's line that fit on the live photo). */
+    {
+        const float rssis[] = {-30.0f, -45.0f, -60.0f, -75.0f, -90.0f, -120.0f};
+        for(size_t i = 0; i < sizeof(rssis) / sizeof(rssis[0]); i++) {
+            char in[16], ex[16];
+            gov_range_estimate(in, sizeof(in), rssis[i], false);
+            gov_range_estimate(ex, sizeof(ex), rssis[i], true);
+            CHECK(strcmp(in, ex) != 0, "EXT bracket differs from INT");
+            CHECK(strlen(in) <= 11, "INT range string fits screen");
+            CHECK(strlen(ex) <= 11, "EXT range string fits screen");
+            CHECK(strstr(in, "m") == NULL || strstr(in, "mi") != NULL, "INT has no metres");
+            CHECK(strstr(ex, "m") == NULL || strstr(ex, "mi") != NULL, "EXT has no metres");
+        }
+    }
+    /* NULL / zero-size destination must not crash. */
+    gov_range_estimate(NULL, 0, -80.0f, false);
+    gov_range_estimate(range, 0, -80.0f, false);
+
     /* Bar mapping. */
     CHECK(gov_rssi_to_bar(-120.0f, 122) == 0, "bar empty below floor");
     CHECK(gov_rssi_to_bar(-100.0f, 122) == 0, "bar empty at floor");
@@ -185,6 +240,74 @@ int main(void) {
     memcpy(sorted, hop2, hn * sizeof(uint32_t));
     qsort(sorted, hn, sizeof(uint32_t), cmp_u32);
     CHECK(memcmp(sorted, seq, hn * sizeof(uint32_t)) == 0, "seed-0 shuffle is a permutation");
+
+    /* --- Manual tune helpers (v1.3) --- */
+
+    /* Step sizes and labels. */
+    CHECK(gov_tune_step_hz(0) == 10000u, "tune step 0 is 10 kHz");
+    CHECK(gov_tune_step_hz(1) == 100000u, "tune step 1 is 100 kHz");
+    CHECK(gov_tune_step_hz(2) == 1000000u, "tune step 2 is 1 MHz");
+    CHECK(gov_tune_step_hz(3) == 10000000u, "tune step 3 is 10 MHz");
+    CHECK(gov_tune_step_hz(99) == 100000u, "tune step out of range defaults 100 kHz");
+    CHECK(strcmp(gov_tune_step_label(0), "10 kHz") == 0, "tune label 10 kHz");
+    CHECK(strcmp(gov_tune_step_label(1), "100 kHz") == 0, "tune label 100 kHz");
+    CHECK(strcmp(gov_tune_step_label(2), "1 MHz") == 0, "tune label 1 MHz");
+    CHECK(strcmp(gov_tune_step_label(3), "10 MHz") == 0, "tune label 10 MHz");
+    CHECK(strcmp(gov_tune_step_label(99), "100 kHz") == 0, "tune label out of range");
+
+    /* Step-size cycling wraps around the 4 sizes. */
+    CHECK(gov_tune_step_cycle(0, 1) == 1, "cycle 10k -> 100k");
+    CHECK(gov_tune_step_cycle(1, 1) == 2, "cycle 100k -> 1M");
+    CHECK(gov_tune_step_cycle(2, 1) == 3, "cycle 1M -> 10M");
+    CHECK(gov_tune_step_cycle(3, 1) == 0, "cycle 10M wraps to 10k");
+    CHECK(gov_tune_step_cycle(0, -1) == 3, "cycle 10k back wraps to 10M");
+    CHECK(gov_tune_step_cycle(3, -1) == 2, "cycle 10M -> 1M");
+    CHECK(gov_tune_step_cycle(1, 0) == 1, "cycle no direction keeps size");
+    CHECK(gov_tune_step_cycle(99, 1) == 2, "cycle stale index normalises first");
+
+    /* Stepping up / down by one step. */
+    CHECK(gov_tune_step_freq(433920000u, 100000u, 1) == 434020000u, "tune up 100 kHz from 433.92");
+    CHECK(
+        gov_tune_step_freq(433920000u, 100000u, -1) == 433820000u,
+        "tune down 100 kHz from 433.92");
+    CHECK(
+        gov_tune_step_freq(413099000u, 10000u, 1) == 413109000u,
+        "tune up 10 kHz from 413.099 (live photo freq)");
+    CHECK(gov_tune_step_freq(400000000u, 10000000u, 1) == 410000000u, "tune up 10 MHz from 400");
+    CHECK(gov_tune_step_freq(433920000u, 100000u, 0) == 433920000u, "tune no direction");
+
+    /* Clamping at the band edges — never wraps around. */
+    CHECK(
+        gov_tune_step_freq(928000000u, 100000u, 1) == 928000000u,
+        "tune up at 928 MHz stays at 928");
+    CHECK(
+        gov_tune_step_freq(927000000u, 10000000u, 1) == 928000000u,
+        "tune up past 928 clamps to 928");
+    CHECK(
+        gov_tune_step_freq(300000000u, 100000u, -1) == 300000000u,
+        "tune down at 300 MHz stays at 300");
+    CHECK(
+        gov_tune_step_freq(305000000u, 10000000u, -1) == 300000000u,
+        "tune down past 300 clamps to 300");
+    CHECK(
+        gov_tune_step_freq(928000000u, 10000000u, -1) == 918000000u,
+        "tune down 10 MHz from top edge");
+    CHECK(
+        gov_tune_step_freq(300000000u, 10000000u, 1) == 310000000u,
+        "tune up 10 MHz from bottom edge");
+    /* Out-of-range inputs step from the nearest edge. */
+    CHECK(
+        gov_tune_step_freq(200000000u, 100000u, -1) == 300000000u,
+        "tune down from below range clamps to 300");
+    CHECK(
+        gov_tune_step_freq(2400000000u, 100000u, 1) == 928000000u,
+        "tune up from above range clamps to 928");
+    /* Default tune frequency is in range. */
+    CHECK(
+        GOV_TUNE_DEFAULT_HZ >= GOV_TUNE_MIN_HZ && GOV_TUNE_DEFAULT_HZ <= GOV_TUNE_MAX_HZ,
+        "tune default 433.92 MHz in range");
+    CHECK(GOV_TUNE_MIN_HZ == 300000000u, "tune min 300 MHz");
+    CHECK(GOV_TUNE_MAX_HZ == 928000000u, "tune max 928 MHz");
 
     if(failures == 0) {
         printf("All GovScan logic tests passed.\n");
